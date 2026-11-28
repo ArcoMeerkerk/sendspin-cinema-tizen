@@ -66,6 +66,17 @@
         .btn-save:focus { outline: 3px solid #fff; outline-offset: 3px; }
         .setup-hint { margin: 22px 0 0; color: #e2e8f0; font-size: 1.45rem; line-height: 1.45; }
         .setup-error { color: #ffbeaf; font-size: 1.35rem; margin: 0 0 18px; }
+        .diag-toggle { display: flex; align-items: center; width: 100%; margin: 0 0 22px; padding: 10px 14px; background: transparent; border: 2px solid transparent; border-radius: 10px; color: #f1f5f9; font-family: inherit; font-size: 1.5rem; font-weight: 650; text-align: left; cursor: pointer; }
+        .diag-toggle:focus { border-color: #b8e1ff; outline: 2px solid #b8e1ff; outline-offset: 2px; }
+        .diag-box { flex: none; width: 1.6rem; height: 1.6rem; margin-right: 16px; border: 2px solid #b7c5d6; border-radius: 6px; display: flex; align-items: center; justify-content: center; }
+        .diag-box svg { width: 80%; height: 80%; display: none; }
+        .diag-toggle[aria-checked="true"] .diag-box { background: #2b7fd0; border-color: #b8e1ff; }
+        .diag-toggle[aria-checked="true"] .diag-box svg { display: block; }
+        #diag-fields[hidden] { display: none; }
+
+        #diag-badge { position: fixed; top: 14px; left: 18px; z-index: 6000; padding: 6px 14px; border-radius: 8px; background: rgba(7, 11, 17, 0.85); border: 1px solid #456987; color: #e2e8f0; font: 600 1.05rem/1.3 monospace; }
+        #diag-badge.ok { border-color: #4ade80; }
+        #diag-badge.fail { border-color: #f87171; color: #ffbeaf; }
 
         @media (max-height: 800px) {
             body { --controls-height: 135px; }
@@ -73,6 +84,12 @@
             .info h1 { font-size: 3rem; }
             .info h2 { font-size: 1.8rem; }
             .progress-wrapper { margin-bottom: 20px; }
+            .setup-title { font-size: 2.4rem; margin-bottom: 16px; }
+            .input-group { margin-bottom: 12px; }
+            .input-group label, .diag-toggle { font-size: 1.25rem; }
+            .input-group input { font-size: 1.4rem; padding: 8px 14px; }
+            .diag-toggle { margin-bottom: 12px; padding: 6px 12px; }
+            .setup-hint { margin-top: 12px; font-size: 1.2rem; }
         }
     </style>
 </head>
@@ -99,12 +116,27 @@
                 <label for="player-name" data-i18n="playerName"></label>
                 <input type="text" id="player-name" placeholder="Sendspin Cinema">
             </div>
+            <button type="button" class="diag-toggle" id="diag-toggle" role="switch" aria-checked="false">
+                <span class="diag-box" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                <span data-i18n="diagnostics"></span>
+            </button>
+            <div class="server-fields" id="diag-fields" hidden>
+                <div class="input-group">
+                    <label for="diag-host" data-i18n="diagHost"></label>
+                    <input type="text" id="diag-host" placeholder="192.168.1.30" spellcheck="false">
+                </div>
+                <div class="input-group">
+                    <label for="diag-port" data-i18n="serverPort"></label>
+                    <input type="text" id="diag-port" inputmode="numeric" placeholder="8930" maxlength="5">
+                </div>
+            </div>
             <p id="setup-error" class="setup-error" role="alert" hidden></p>
             <button type="button" class="btn-save" id="save-btn" data-i18n="save"></button>
             <p class="setup-hint" data-i18n="hint"></p>
         </div>
     </div>
 
+    <div id="diag-badge" hidden></div>
     <div id="bg-overlay"></div>
     <div id="bg-vignette"></div>
 
@@ -140,9 +172,11 @@
 
     <script type="module">
         import { SendspinPlayer } from './sendspin-lib.js';
+        import { createTelemetry, readDiagOptions, DIAG_DEFAULT_PORT } from './telemetry.js';
 
         const I18N = {
             en: {
+                diagnostics: 'Send diagnostics to a laptop', diagHost: 'Laptop IP address for diagnostics', invalidDiag: 'Enter the laptop IP address and a port from 1 to 65535 for diagnostics.',
                 loading: 'Connecting to Music Assistant…', ready: 'Ready', settings: 'Settings',
                 serverIp: 'Music Assistant IP address', serverPort: 'Port', playerName: 'Player name', save: 'Save',
                 invalidAddress: 'Enter a valid address and a port from 1 to 65535.',
@@ -151,6 +185,7 @@
                 previous: 'Previous track', play: 'Play', pause: 'Pause', next: 'Next track'
             },
             nl: {
+                diagnostics: 'Diagnose naar laptop sturen', diagHost: 'IP-adres van laptop voor diagnose', invalidDiag: 'Vul voor de diagnose het IP-adres van de laptop en een poort tussen 1 en 65535 in.',
                 loading: 'Verbinden met Music Assistant…', ready: 'Klaar', settings: 'Instellingen',
                 serverIp: 'IP-adres van Music Assistant', serverPort: 'Poort', playerName: 'Spelernaam', save: 'Opslaan',
                 invalidAddress: 'Vul een geldig adres en een poort tussen 1 en 65535 in.',
@@ -159,6 +194,7 @@
                 previous: 'Vorig nummer', play: 'Afspelen', pause: 'Pauzeren', next: 'Volgend nummer'
             },
             de: {
+                diagnostics: 'Diagnose an Laptop senden', diagHost: 'IP-Adresse des Laptops für die Diagnose', invalidDiag: 'Gib für die Diagnose die IP-Adresse des Laptops und einen Port zwischen 1 und 65535 ein.',
                 loading: 'Verbindung mit Music Assistant wird hergestellt…', ready: 'Bereit', settings: 'Einstellungen',
                 serverIp: 'IP-Adresse von Music Assistant', serverPort: 'Port', playerName: 'Playername', save: 'Speichern',
                 invalidAddress: 'Gib eine gültige Adresse und einen Port zwischen 1 und 65535 ein.',
@@ -167,6 +203,7 @@
                 previous: 'Vorheriger Titel', play: 'Wiedergabe', pause: 'Pause', next: 'Nächster Titel'
             },
             fr: {
+                diagnostics: 'Envoyer le diagnostic à un ordinateur', diagHost: 'Adresse IP de l’ordinateur pour le diagnostic', invalidDiag: 'Saisissez l’adresse IP de l’ordinateur et un port compris entre 1 et 65535 pour le diagnostic.',
                 loading: 'Connexion à Music Assistant…', ready: 'Prêt', settings: 'Paramètres',
                 serverIp: 'Adresse IP de Music Assistant', serverPort: 'Port', playerName: 'Nom du lecteur', save: 'Enregistrer',
                 invalidAddress: 'Saisissez une adresse valide et un port compris entre 1 et 65535.',
@@ -175,6 +212,7 @@
                 previous: 'Piste précédente', play: 'Lire', pause: 'Mettre en pause', next: 'Piste suivante'
             },
             es: {
+                diagnostics: 'Enviar diagnóstico a un portátil', diagHost: 'Dirección IP del portátil para el diagnóstico', invalidDiag: 'Introduce la dirección IP del portátil y un puerto entre 1 y 65535 para el diagnóstico.',
                 loading: 'Conectando con Music Assistant…', ready: 'Listo', settings: 'Ajustes',
                 serverIp: 'Dirección IP de Music Assistant', serverPort: 'Puerto', playerName: 'Nombre del reproductor', save: 'Guardar',
                 invalidAddress: 'Introduce una dirección válida y un puerto entre 1 y 65535.',
@@ -183,6 +221,7 @@
                 previous: 'Pista anterior', play: 'Reproducir', pause: 'Pausar', next: 'Pista siguiente'
             },
             sr: {
+                diagnostics: 'Šalji dijagnostiku na laptop', diagHost: 'IP adresa laptopa za dijagnostiku', invalidDiag: 'Unesi IP adresu laptopa i port između 1 i 65535 za dijagnostiku.',
                 loading: 'Povezivanje sa Music Assistant-om…', ready: 'Spreman', settings: 'Podešavanja',
                 serverIp: 'IP adresa za Music Assistant', serverPort: 'Port', playerName: 'Ime plejera', save: 'Sačuvaj',
                 invalidAddress: 'Unesi ispravnu adresu i port između 1 i 65535.',
@@ -211,11 +250,18 @@
         const portInput = document.getElementById('server-port');
         const nameInput = document.getElementById('player-name');
         const saveBtn = document.getElementById('save-btn');
+        const diagToggle = document.getElementById('diag-toggle');
+        const diagFields = document.getElementById('diag-fields');
+        const diagHostInput = document.getElementById('diag-host');
+        const diagPortInput = document.getElementById('diag-port');
+        const diagBadge = document.getElementById('diag-badge');
         const settingsBtn = document.getElementById('settings-trigger');
         const prevBtn = document.getElementById('prev-btn');
         const playBtn = document.getElementById('play-btn');
         const nextBtn = document.getElementById('next-btn');
-        const setupFields = [ipInput, portInput, nameInput, saveBtn];
+        const setupFieldList = () => diagFields.hidden
+            ? [ipInput, portInput, nameInput, diagToggle, saveBtn]
+            : [ipInput, portInput, nameInput, diagToggle, diagHostInput, diagPortInput, saveBtn];
         const controlRow = [prevBtn, playBtn, nextBtn];
 
         const titleEl = document.getElementById('title');
@@ -272,10 +318,10 @@
         };
         coverEl.onerror = showArtworkPlaceholder;
 
-        function parseServerAddress(address, port) {
+        function parseServerAddress(address, port, defaultPort = DEFAULT_SERVER_PORT) {
             const match = /^(\[[^\]]+\]|[^:[\]/\\?#@\s]+)(?::(\d+))?$/.exec(address.trim());
             if (!match) return null;
-            const portText = port.trim() || match[2] || String(DEFAULT_SERVER_PORT);
+            const portText = port.trim() || match[2] || String(defaultPort);
             const portNumber = Number(portText);
             if (!/^\d{1,5}$/.test(portText) || portNumber < 1 || portNumber > 65535) return null;
             try {
@@ -290,12 +336,25 @@
             return parseServerAddress(localStorage.getItem('ma_server_ip') || '', localStorage.getItem('ma_server_port') || '');
         }
 
+        function savedDiagEndpoint() {
+            if (localStorage.getItem('diag_enabled') !== '1') return null;
+            return parseServerAddress(localStorage.getItem('diag_host') || '', localStorage.getItem('diag_port') || '', DIAG_DEFAULT_PORT);
+        }
+
+        function setDiagToggle(on) {
+            diagToggle.setAttribute('aria-checked', on ? 'true' : 'false');
+            diagFields.hidden = !on;
+        }
+
         window.openSettings = () => {
             setupScreen.style.display = 'flex';
             const endpoint = savedServerAddress();
             ipInput.value = endpoint ? endpoint.host : (localStorage.getItem('ma_server_ip') || '');
             portInput.value = endpoint && endpoint.port !== DEFAULT_SERVER_PORT ? String(endpoint.port) : '';
             nameInput.value = localStorage.getItem('ma_player_name') || '';
+            setDiagToggle(localStorage.getItem('diag_enabled') === '1');
+            diagHostInput.value = localStorage.getItem('diag_host') || '';
+            diagPortInput.value = localStorage.getItem('diag_port') || '';
             setupError.hidden = true;
             ipInput.focus();
         };
@@ -313,22 +372,93 @@
                 setupError.hidden = false;
                 return;
             }
+            const diagOn = diagToggle.getAttribute('aria-checked') === 'true';
+            const diagEndpoint = diagOn ? parseServerAddress(diagHostInput.value, diagPortInput.value, DIAG_DEFAULT_PORT) : null;
+            if (diagOn && !diagEndpoint) {
+                setupError.textContent = t('invalidDiag');
+                setupError.hidden = false;
+                diagHostInput.focus();
+                return;
+            }
             localStorage.setItem('ma_server_ip', endpoint.host);
             localStorage.setItem('ma_server_port', String(endpoint.port));
             localStorage.setItem('ma_player_name', name);
+            localStorage.setItem('diag_enabled', diagOn ? '1' : '0');
+            if (diagEndpoint) {
+                localStorage.setItem('diag_host', diagEndpoint.host);
+                // Keep the port field empty when the default is used.
+                if (diagEndpoint.port === DIAG_DEFAULT_PORT) localStorage.removeItem('diag_port');
+                else localStorage.setItem('diag_port', String(diagEndpoint.port));
+            }
             location.reload();
         };
+
+        // Diagnostics: started before anything else so console output and errors from startup are captured too.
+        let telemetry = null;
+        const diagEndpoint = savedDiagEndpoint();
+        if (diagEndpoint) {
+            try {
+                telemetry = createTelemetry({
+                    host: diagEndpoint.host,
+                    port: diagEndpoint.port,
+                    device: localStorage.getItem('ma_player_name') || DEFAULT_PLAYER_NAME,
+                    getUiState: () => ({ title: titleEl.textContent, artist: artistEl.textContent, audioHint: !audioHint.hidden, settingsOpen: setupScreen.style.display === 'flex' }),
+                    onStatus: (status) => {
+                        diagBadge.className = status.ok ? 'ok' : 'fail';
+                        diagBadge.textContent = status.ok
+                            ? `DIAG → ${diagEndpoint.host}:${diagEndpoint.port} ✓ ${status.sentOk}`
+                            : `DIAG → ${diagEndpoint.host}:${diagEndpoint.port} ✗ ${status.error}`;
+                    },
+                });
+                telemetry.start();
+                window.telemetry = telemetry;
+                diagBadge.textContent = `DIAG → ${diagEndpoint.host}:${diagEndpoint.port} …`;
+                diagBadge.hidden = false;
+            } catch (error) {
+                console.error('Sendspin: telemetry failed to start', error);
+            }
+        }
+
+        function buildPlayerOptions() {
+            // Overrides that can be set remotely through the diagnostics server; only used while diagnostics are on.
+            const opts = telemetry ? readDiagOptions() : {};
+            const extra = {};
+            // PCM first: no decoding work on the TV CPU and no dependency on the TV's FLAC/Opus decoders.
+            extra.codecs = opts.codecs ? opts.codecs.split(',').map(s => s.trim()).filter(Boolean) : ['pcm', 'flac', 'opus'];
+            if (opts.correctionMode) extra.correctionMode = opts.correctionMode;
+            if (opts.syncDelay !== undefined && isFinite(Number(opts.syncDelay))) extra.syncDelay = Number(opts.syncDelay);
+            if (opts.outputLatencyComp) extra.useOutputLatencyCompensation = opts.outputLatencyComp !== 'off';
+            if (opts.bufferCapacity && isFinite(Number(opts.bufferCapacity))) extra.bufferCapacity = Number(opts.bufferCapacity);
+            if (opts.outputMode === 'media-element') {
+                const el = document.createElement('audio');
+                el.style.display = 'none';
+                document.body.appendChild(el);
+                extra.audioElement = el;
+            }
+            return { extra, opts };
+        }
+
+        function safeCommand(command) {
+            try {
+                window.playerInstance?.sendCommand(command);
+            } catch (error) {
+                // The server may not list every command (e.g. while grouped); don't let the UI break on it.
+                console.warn('Sendspin: command failed', command, error);
+            }
+        }
 
         async function init() {
             const endpoint = savedServerAddress();
             const savedName = localStorage.getItem('ma_player_name');
-            
+
             if (!endpoint) { window.openSettings(); return; }
 
-            // Generiše bezbedan ID za server (npr. Dnevna Soba -> webos-dnevna-soba)
+            // Stable player id derived from the name (kept as-is so existing Music Assistant players stay the same)
             const safePlayerId = 'webos-' + (savedName || 'lg-cinema').toLowerCase().replace(/[^a-z0-9]/g, '-');
+            const { extra, opts } = buildPlayerOptions();
 
             window.playerInstance = new SendspinPlayer({
+                ...extra,
                 playerId: safePlayerId,
                 baseUrl: `http://${endpoint.host}:${endpoint.port}`,
                 clientName: savedName || DEFAULT_PLAYER_NAME,
@@ -358,6 +488,15 @@
                     playBtn.setAttribute('aria-label', t(isPlaying ? 'pause' : 'play'));
                 }
             });
+            if (telemetry) {
+                telemetry.attachPlayer(window.playerInstance, {
+                    playerId: safePlayerId,
+                    serverUrl: `http://${endpoint.host}:${endpoint.port}`,
+                    clientName: savedName || DEFAULT_PLAYER_NAME,
+                    diagOptions: opts,
+                    codecsRequested: extra.codecs,
+                });
+            }
             await window.playerInstance.connect().catch(() => {
                 // The WebSocket manager retries; preserve the connecting state.
             });
@@ -388,13 +527,17 @@
 
         // The TV on-screen keyboard "Done" key arrives as keyCode 65376, not Enter, and OK/Enter on an input opens the keyboard.
         function onSetupKey(e, key) {
-            const i = setupFields.indexOf(document.activeElement);
+            const fields = setupFieldList();
+            const i = fields.indexOf(document.activeElement);
             if (e.keyCode === KEY_IME_DONE || key === 'ArrowDown') {
                 e.preventDefault();
-                move(setupFields, i, 1);
+                move(fields, i, 1);
             } else if (key === 'ArrowUp') {
                 e.preventDefault();
-                move(setupFields, i, -1);
+                move(fields, i, -1);
+            } else if (key === 'Enter' && document.activeElement === diagToggle) {
+                e.preventDefault();
+                diagToggle.click();
             } else if (key === 'Enter' && document.activeElement === saveBtn) {
                 e.preventDefault();
                 window.saveConfig();
@@ -411,7 +554,7 @@
             const media = MEDIA_COMMANDS[e.keyCode];
             if (media) {
                 const command = media === 'playpause' ? (isPlaying ? 'pause' : 'play') : media;
-                window.playerInstance?.sendCommand(command);
+                safeCommand(command);
                 return;
             }
 
@@ -440,6 +583,7 @@
 
         window.addEventListener('keydown', (e) => {
             const key = e.key && e.key !== 'Unidentified' ? e.key : REMOTE_KEYS[e.keyCode];
+            if (telemetry) telemetry.emit('key', { keyCode: e.keyCode, key: e.key, focus: document.activeElement && (document.activeElement.id || document.activeElement.tagName) });
             if (setupScreen.style.display === 'flex') onSetupKey(e, key);
             else {
                 onPlayerKey(e, key);
@@ -451,11 +595,12 @@
         });
         window.addEventListener('mousemove', showUI);
         saveBtn.onclick = () => window.saveConfig();
+        diagToggle.onclick = () => setDiagToggle(diagToggle.getAttribute('aria-checked') !== 'true');
         playBtn.onclick = () => {
-            if (!window.playerInstance?.audioNeedsActivation) window.playerInstance?.sendCommand(isPlaying ? 'pause' : 'play');
+            if (!window.playerInstance?.audioNeedsActivation) safeCommand(isPlaying ? 'pause' : 'play');
         };
-        document.getElementById('prev-btn').onclick = () => window.playerInstance?.sendCommand('previous');
-        document.getElementById('next-btn').onclick = () => window.playerInstance?.sendCommand('next');
+        prevBtn.onclick = () => safeCommand('previous');
+        nextBtn.onclick = () => safeCommand('next');
 
         init();
     </script>

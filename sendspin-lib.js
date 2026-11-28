@@ -157,6 +157,13 @@ class AudioProcessor {
         this._correctionMode = correctionMode;
         this.useOutputLatencyCompensation = useOutputLatencyCompensation;
         this.syncDelayMs = this.sanitizeSyncDelayMs(this.syncDelayMs);
+        // Diagnostic counters (read by telemetry.js; never reset by the library)
+        this.diag = {
+            chunksIn: 0, decodeFail: 0, noFormat: 0, noContext: 0, staleGeneration: 0,
+            queueSkipNotRunning: 0, queueSkipNotSynced: 0,
+            scheduled: 0, droppedLate: 0, lastDrop: null, lastScheduled: null,
+            contextSampleRateFallback: false,
+        };
         // Load persisted output latency from storage
         this.loadPersistedLatency();
     }
@@ -852,7 +859,16 @@ class AudioProcessor {
             navigator.audioSession.type = "playback";
         }
         const streamSampleRate = this.stateManager.currentStreamFormat?.sample_rate || 48000;
-        this.audioContext = new AudioContext({ sampleRate: streamSampleRate });
+        const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+        try {
+            this.audioContext = new AudioContextCtor({ sampleRate: streamSampleRate });
+        }
+        catch (e) {
+            // Some TV browsers reject a forced sample rate; Web Audio resamples buffers itself.
+            console.warn("Sendspin: AudioContext rejected sampleRate " + streamSampleRate + ", using device default", e);
+            this.diag.contextSampleRateFallback = true;
+            this.audioContext = new AudioContextCtor();
+        }
         this.gainNode = this.audioContext.createGain();
         const audioElement = this.audioElement;
         if (this.outputMode === "direct") {
@@ -1384,11 +1400,14 @@ class AudioProcessor {
     // Handle binary audio message
     async handleBinaryMessage(data) {
         const format = this.stateManager.currentStreamFormat;
+        this.diag.chunksIn++;
         if (!format) {
+            this.diag.noFormat++;
             console.warn("Sendspin: Received audio chunk but no stream format set");
             return;
         }
         if (!this.audioContext) {
+            this.diag.noContext++;
             console.warn("Sendspin: Received audio chunk but no audio context");
             return;
         }
@@ -1424,6 +1443,7 @@ class AudioProcessor {
             if (audioBuffer) {
                 // Check if stream generation changed during async decode
                 if (generation !== this.stateManager.streamGeneration) {
+                    this.diag.staleGeneration++;
                     return;
                 }
                 // Add to queue for ordered playback
@@ -1435,6 +1455,7 @@ class AudioProcessor {
                 this.scheduleQueueProcessing();
             }
             else {
+                this.diag.decodeFail++;
                 console.error("Sendspin: Failed to decode audio buffer");
             }
         }
@@ -1443,8 +1464,10 @@ class AudioProcessor {
     processAudioQueue() {
         if (!this.audioContext || !this.gainNode)
             return;
-        if (this.audioContext.state !== "running")
+        if (this.audioContext.state !== "running") {
+            this.diag.queueSkipNotRunning++;
             return;
+        }
         // Filter out any chunks from old streams (safety check)
         const currentGeneration = this.stateManager.streamGeneration;
         this.audioBufferQueue = this.audioBufferQueue.filter((chunk) => chunk.generation === currentGeneration);
@@ -1452,6 +1475,7 @@ class AudioProcessor {
         this.audioBufferQueue.sort((a, b) => a.serverTime - b.serverTime);
         // Don't schedule until time sync is ready
         if (!this.timeFilter.is_synchronized) {
+            this.diag.queueSkipNotSynced++;
             return;
         }
         const { audioContextTimeSec: audioContextTime, audioContextRawTimeSec, nowMs, nowUs, } = this.getTimingSnapshot();
@@ -1613,6 +1637,13 @@ class AudioProcessor {
             // Drop only if we already missed the logical playback time. Missing the
             // early-start window just means we apply less sync delay for this chunk.
             if (playbackTime < audioContextRawTimeSec) {
+                this.diag.droppedLate++;
+                this.diag.lastDrop = {
+                    lateMs: Math.round((audioContextRawTimeSec - playbackTime) * 1000),
+                    targetMs: Math.round((targetPlaybackTime - audioContextRawTimeSec) * 1000),
+                    outputLatencyMs: Math.round(outputLatencySec * 1000),
+                    serverTime: chunk.serverTime,
+                };
                 // Reset seamless tracking since we dropped a chunk
                 this.nextPlaybackTime = 0;
                 this.nextScheduleTime = 0;
@@ -1626,6 +1657,13 @@ class AudioProcessor {
             source.playbackRate.value = playbackRate; // Apply rate correction
             source.connect(this.gainNode);
             source.start(effectiveScheduleTime);
+            this.diag.scheduled++;
+            this.diag.lastScheduled = {
+                aheadMs: Math.round((effectiveScheduleTime - audioContextRawTimeSec) * 1000),
+                rate: playbackRate,
+                durationMs: Math.round(chunk.buffer.duration * 1000),
+                sampleRate: chunk.buffer.sampleRate,
+            };
             // Track for seamless scheduling of next chunk
             // Account for actual duration with playback rate adjustment
             const actualDuration = chunk.buffer.duration / playbackRate;
@@ -2116,7 +2154,8 @@ class ProtocolHandler {
     // Get supported codecs for the current browser
     getBrowserSupportedCodecs() {
         const userAgent = typeof navigator !== "undefined" ? navigator.userAgent : "";
-        const isSafari = /^((?!chrome|android).)*safari/i.test(userAgent);
+        // Samsung Tizen's Chromium UA contains "Safari" but not "Chrome"; it is not Safari.
+        const isSafari = /^((?!chrome|android).)*safari/i.test(userAgent) && !/tizen|smart-tv/i.test(userAgent);
         const isFirefox = /firefox/i.test(userAgent);
         // Check if native Opus decoder is available (requires secure context)
         const hasNativeOpus = typeof AudioDecoder !== "undefined";
@@ -2819,7 +2858,7 @@ function detectIsSafari() {
     if (typeof navigator === "undefined")
         return false;
     const ua = navigator.userAgent;
-    return /Safari/i.test(ua) && !/Chrome/i.test(ua);
+    return /Safari/i.test(ua) && !/Chrome/i.test(ua) && !/Tizen|SMART-TV/i.test(ua);
 }
 function detectIsMac() {
     if (typeof navigator === "undefined")

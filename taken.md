@@ -26,3 +26,14 @@
 - [x] Simuleer **Gereed** in de instellingen van Sendspin Cinema. Toetscode `65376` behield het IP-adres, de poort en de spelernaam en verplaatste de focus naar het volgende veld. Opslaan via **OK** op de virtuele afstandsbediening werkte.
 - [ ] Controleer **Gereed** met het echte schermtoetsenbord op de Samsung-tv.
 - [ ] Controleer modulebeheer in TizenBrew op een fysieke tv of met de officiële [Samsung TV Emulator](https://developer.samsung.com/smarttv/develop/getting-started/using-sdk/tv-emulator.html). TizenBrew 2.0.5 laadde zijn assets en `$WEBAPIS` niet in de Simulator. Het GitHub-invoerveld is daar niet getest.
+
+## 4. Geen geluid in een Sendspin-groep
+
+Melding 28-11-2026: in een Sendspin-groep toont de tv de titel maar speelt niets af. Een lokale groep in Music Assistant (telefoon) speelt wel af.
+
+- [x] Bouw live diagnose: instelling **Diagnose naar laptop sturen** met IP en optionele poort (standaard `8930`), `telemetry.js` op de tv en `tools/diag-server.mjs` op de laptop. Commando's op afstand zoals `testTone`, `enableAudio`, `setOption codecs …` en `reload`.
+- [x] Herstel: de Tizen-browser werd als Safari herkend, waardoor FLAC ontbrak in de ondersteunde formaten. De speler vraagt nu eerst PCM (geen decoderwerk op de tv), daarna FLAC en Opus.
+- [x] Herstel: knoppen breken niet meer als de server een commando niet aanbiedt. `AudioContext` valt terug op de standaardsamplefrequentie als de tv een vaste frequentie weigert.
+- [ ] Verzamel diagnose op de tv: één keer in de Sendspin-groep en één keer los.
+- [ ] Bepaal de oorzaak uit de diagnose en herstel die.
+

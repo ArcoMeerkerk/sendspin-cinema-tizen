@@ -60,6 +60,15 @@ When you first launch the app, Music Assistant may hide the new player by defaul
 
 Select **Sendspin Cinema** or the player name you configured as the playback device in Music Assistant. If the TV shows a prompt to enable sound, press **OK** on the TV remote.
 
+## 🩺 Diagnostics (troubleshooting playback)
+If the TV shows the track but stays silent, you can stream live diagnostics from the TV to a laptop on the same network.
+
+1. On the laptop run `node tools/diag-server.mjs` (Node 18+, no install needed). It listens on port **8930** and prints the laptop's IP addresses. Allow it through the firewall for private networks.
+2. On the TV open **Settings**, tick **Send diagnostics to a laptop**, enter the laptop's IP address (leave **Port** blank for 8930) and select **Save**. A small `DIAG` badge at the top left shows whether the laptop receives the data.
+3. Reproduce the problem. Everything is logged to `diag-logs/` (one `.ndjson` file per app start) and shown live at `http://localhost:8930/`.
+
+The TV sends its environment (model, firmware, browser features), every protocol message, audio chunk timing (how early each chunk arrives), decode and scheduling counters, clock sync, AudioContext state, output level and all console output. From the viewer you can also send test commands, such as `testTone destination`, `enableAudio`, `setOption codecs flac,pcm` followed by `reload`, or `clearOptions`. Untick the option to switch diagnostics off; remote overrides are ignored while it is off.
+
 ## ☕ Support the Project
 If this app made your home theater experience better, consider buying me a coffee! 
 
