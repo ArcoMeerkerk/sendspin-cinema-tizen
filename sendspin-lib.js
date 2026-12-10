@@ -162,8 +162,10 @@ class AudioProcessor {
             chunksIn: 0, decodeFail: 0, noFormat: 0, noContext: 0, staleGeneration: 0,
             queueSkipNotRunning: 0, queueSkipNotSynced: 0,
             scheduled: 0, droppedLate: 0, lastDrop: null, lastScheduled: null,
+            hardResyncError: 0, hardResyncGap: 0, cutSources: 0, underruns: 0,
             contextSampleRateFallback: false,
         };
+        this.maxScheduleHorizonSec = 0; // 0 = library default (up to 20 s)
         // Load persisted output latency from storage
         this.loadPersistedLatency();
     }
@@ -226,13 +228,38 @@ class AudioProcessor {
     }
     getTargetScheduledHorizonSec() {
         const errorMs = this.timeFilter.error / 1000;
+        let horizonSec = SCHEDULE_HORIZON_POOR_SEC;
         if (errorMs < SCHEDULE_HORIZON_PRECISE_ERROR_MS) {
-            return SCHEDULE_HORIZON_PRECISE_SEC;
+            horizonSec = SCHEDULE_HORIZON_PRECISE_SEC;
         }
-        if (errorMs <= SCHEDULE_HORIZON_GOOD_ERROR_MS) {
-            return SCHEDULE_HORIZON_GOOD_SEC;
+        else if (errorMs <= SCHEDULE_HORIZON_GOOD_ERROR_MS) {
+            horizonSec = SCHEDULE_HORIZON_GOOD_SEC;
         }
-        return SCHEDULE_HORIZON_POOR_SEC;
+        // Low-end devices (TVs) choke on hundreds of pending AudioBufferSourceNodes; cap the lookahead.
+        if (this.maxScheduleHorizonSec > 0) {
+            horizonSec = Math.min(horizonSec, this.maxScheduleHorizonSec);
+        }
+        return horizonSec;
+    }
+    // After a hard resync cut already-scheduled (earlier) chunks back into the queue, the current
+    // chunk must not be scheduled ahead of them: put it back and restart scheduling from the
+    // earliest queued chunk. Otherwise the requeued chunks look like a timestamp gap and trigger
+    // another resync, which repeats in a loop (seen on Tizen as hundreds of resyncs per minute).
+    restartAfterCut(chunk, cut) {
+        this.diag.cutSources += cut.cutCount;
+        if (cut.requeuedCount === 0) {
+            return false;
+        }
+        this.audioBufferQueue.push(chunk);
+        this.audioBufferQueue.sort((a, b) => a.serverTime - b.serverTime);
+        this.recorrectionMinScheduleTimeSec = cut.keptTailEndTimeSec > 0 ? cut.keptTailEndTimeSec : null;
+        this.nextPlaybackTime = 0;
+        this.nextScheduleTime = 0;
+        this.lastScheduledServerTime = 0;
+        this.currentCorrectionMethod = "resync";
+        this.lastSamplesAdjusted = 0;
+        this.currentPlaybackRate = 1.0;
+        return true;
     }
     getScheduledAheadSec(currentTimeSec) {
         let farthestScheduledSec = this.nextScheduleTime;
@@ -1549,7 +1576,11 @@ class AudioProcessor {
                         this.resyncCount++;
                         this._intervalResyncCount++;
                         this.resetSyncErrorEma();
-                        this.cutScheduledSources(targetPlaybackTime - syncDelaySec);
+                        this.diag.hardResyncError++;
+                        const cut = this.cutScheduledSources(targetPlaybackTime - syncDelaySec);
+                        if (this.restartAfterCut(chunk, cut)) {
+                            continue;
+                        }
                         playbackTime = targetPlaybackTime;
                         scheduleTime = playbackTime - syncDelaySec;
                         playbackRate = 1.0;
@@ -1623,7 +1654,11 @@ class AudioProcessor {
                     this.noteHardResync(nowMs);
                     this.resyncCount++;
                     this._intervalResyncCount++;
-                    this.cutScheduledSources(targetPlaybackTime - syncDelaySec);
+                    this.diag.hardResyncGap++;
+                    const cut = this.cutScheduledSources(targetPlaybackTime - syncDelaySec);
+                    if (this.restartAfterCut(chunk, cut)) {
+                        continue;
+                    }
                     playbackTime = targetPlaybackTime;
                     scheduleTime = playbackTime - syncDelaySec;
                     playbackRate = 1.0;
@@ -1685,6 +1720,9 @@ class AudioProcessor {
                 if (idx > -1)
                     this.scheduledSources.splice(idx, 1);
                 if (this.scheduledSources.length === 0) {
+                    if (this.stateManager.isPlaying) {
+                        this.diag.underruns++;
+                    }
                     this.resetScheduledPlaybackState("all scheduled audio ended");
                     if (this.audioBufferQueue.length > 0) {
                         this.processAudioQueue();
@@ -2929,6 +2967,9 @@ class SendspinPlayer {
             storage = localStorage;
         }
         this.audioProcessor = new AudioProcessor(this.stateManager, this.timeFilter, outputMode, config.audioElement, isAndroid, this.ownsAudioElement, isAndroid ? SILENT_AUDIO_SRC : undefined, config.syncDelay ?? getDefaultSyncDelay(), config.useHardwareVolume ?? false, config.correctionMode ?? "sync", storage, config.useOutputLatencyCompensation ?? true);
+        if (config.scheduleHorizonSec > 0) {
+            this.audioProcessor.maxScheduleHorizonSec = config.scheduleHorizonSec;
+        }
         // Initialize WebSocket manager
         this.wsManager = new WebSocketManager();
         // Initialize protocol handler

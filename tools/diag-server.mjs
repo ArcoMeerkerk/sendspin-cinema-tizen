@@ -11,7 +11,7 @@
 //   commands: snapshot | env | verbose on|off | enableAudio | reconnect | reload |
 //             correctionMode sync|quality|quality-local | syncDelay <ms> | volume <0-100> |
 //             mute true|false | controller <play|pause|next|previous> | testTone destination|gain |
-//             clearLatency | setOption <codecs|correctionMode|syncDelay|outputLatencyComp|outputMode|bufferCapacity> [value] |
+//             clearLatency | setOption <codecs|correctionMode|syncDelay|outputLatencyComp|outputMode|bufferCapacity|scheduleHorizon> [value] |
 //             clearOptions
 //   (setOption values take effect after "reload")
 
@@ -60,7 +60,9 @@ function summarize(ev) {
             const q = d.sched ? `q=${d.sched.queue}/${d.sched.scheduledSources} ahead=${d.sched.aheadMs}ms` : '';
             const lvl = d.level ? `rms=${d.level.rms} peak=${d.peakSinceLast}` : '';
             const pl = d.player ? `${d.player.isPlaying ? 'PLAY' : 'idle'} vol=${d.player.volume}${d.player.muted ? ' MUTED' : ''}` : '';
-            return `snap ${pl} ${fmt} ${ctx} ${tm} ${ch} ${dd} ${q} ${lvl}`;
+            const rs = d.diagDelta ? `resync+${(d.diagDelta.hardResyncError || 0) + (d.diagDelta.hardResyncGap || 0)} cut+${d.diagDelta.cutSources || 0} underrun+${d.diagDelta.underruns || 0}` : '';
+            const pf = d.perf ? `fps=${d.perf.fps} worstFrame=${d.perf.worstFrameMs}ms lag=${d.perf.lagMaxMs}ms long=${d.perf.longTasks}/${d.perf.longTaskMs}ms` : '';
+            return `snap ${pl} ${fmt} ${ctx} ${tm} ${ch} ${dd} ${rs} ${q} ${lvl} ${pf}`;
         }
         case 'rx':
         case 'tx': {

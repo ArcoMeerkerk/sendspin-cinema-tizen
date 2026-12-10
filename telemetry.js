@@ -5,7 +5,7 @@
 // Kept compatible with older TV Chromium builds (no ||=, ??=, Array.prototype.at, etc.).
 
 export const DIAG_DEFAULT_PORT = 8930;
-export const DIAG_OPTION_KEYS = ['codecs', 'correctionMode', 'syncDelay', 'outputLatencyComp', 'outputMode', 'bufferCapacity'];
+export const DIAG_OPTION_KEYS = ['codecs', 'correctionMode', 'syncDelay', 'outputLatencyComp', 'outputMode', 'bufferCapacity', 'scheduleHorizon'];
 
 const FLUSH_INTERVAL_MS = 1000;
 const SNAPSHOT_INTERVAL_MS = 1000;
@@ -109,6 +109,49 @@ export function createTelemetry(config) {
     let analyserContext = null;
     let peakSinceSnap = 0;
 
+    // ---------- main-thread / rendering performance ----------
+    // Event-loop lag shows JS stalls (audio scheduling, GC); rAF frame times show UI stutter;
+    // long tasks (if supported) name the blocking work.
+    let perf = null;
+    function resetPerf() {
+        perf = { lagMaxMs: 0, lagOver50: 0, frames: 0, worstFrameMs: 0, framesOver50: 0, longTasks: 0, longTaskMs: 0, longTaskMaxMs: 0 };
+    }
+    resetPerf();
+    function startPerfMonitor() {
+        let expected = now() + 50;
+        setInterval(() => {
+            const t = now();
+            const lag = t - expected;
+            if (lag > perf.lagMaxMs) perf.lagMaxMs = lag;
+            if (lag > 50) perf.lagOver50++;
+            expected = t + 50;
+        }, 50);
+        let last = 0;
+        const frame = (ts) => {
+            if (last) {
+                const dt = ts - last;
+                perf.frames++;
+                if (dt > perf.worstFrameMs) perf.worstFrameMs = dt;
+                if (dt > 50) perf.framesOver50++;
+            }
+            last = ts;
+            requestAnimationFrame(frame);
+        };
+        requestAnimationFrame(frame);
+        try {
+            if (typeof PerformanceObserver !== 'undefined' && PerformanceObserver.supportedEntryTypes && PerformanceObserver.supportedEntryTypes.indexOf('longtask') !== -1) {
+                new PerformanceObserver(list => {
+                    list.getEntries().forEach(entry => {
+                        perf.longTasks++;
+                        perf.longTaskMs += entry.duration;
+                        if (entry.duration > perf.longTaskMaxMs) perf.longTaskMaxMs = entry.duration;
+                        if (entry.duration > 200) emit('longtask', { ms: Math.round(entry.duration), name: entry.name });
+                    });
+                }).observe({ entryTypes: ['longtask'] });
+            }
+        } catch (e) { /* not supported */ }
+    }
+
     function resetChunkWindow() {
         chunkWindow = { count: 0, bytes: 0, types: {}, leadMs: makeStats(), decodeMs: makeStats(), durationMs: makeStats(), notSynced: 0 };
     }
@@ -189,6 +232,7 @@ export function createTelemetry(config) {
         window.addEventListener('unhandledrejection', e => emit('error', { kind: 'unhandledrejection', reason: safeValue(e.reason) }));
         document.addEventListener('visibilitychange', () => emit('page', { visibility: document.visibilityState, hidden: document.hidden }));
         window.addEventListener('pagehide', () => { emit('page', { event: 'pagehide' }); flush(); });
+        document.addEventListener('transitionstart', e => { if (e.target && e.target.id) emit('ui', { transition: e.propertyName, target: e.target.id }); });
         window.addEventListener('online', () => emit('page', { event: 'online' }));
         window.addEventListener('offline', () => emit('page', { event: 'offline' }));
     }
@@ -313,6 +357,8 @@ export function createTelemetry(config) {
 
     function snapshot(reason) {
         const snap = { reason: reason || 'interval', queueOut: queue.length, droppedEvents: droppedEvents, sentOk: sentOk, sendFail: sendFail };
+        snap.perf = { lagMaxMs: round(perf.lagMaxMs, 0), lagOver50: perf.lagOver50, fps: perf.frames, worstFrameMs: round(perf.worstFrameMs, 0), framesOver50: perf.framesOver50, longTasks: perf.longTasks, longTaskMs: round(perf.longTaskMs, 0), longTaskMaxMs: round(perf.longTaskMaxMs, 0) };
+        resetPerf();
         if (!player) { emit('snap', snap); return; }
         const ap = player.audioProcessor;
         const sm = player.stateManager;
@@ -349,6 +395,7 @@ export function createTelemetry(config) {
                 nextPlaybackTime: round(ap.nextPlaybackTime, 3),
                 smoothedOutputLatencyMs: ap.smoothedOutputLatencyUs !== null ? round(ap.smoothedOutputLatencyUs / 1000, 1) : null,
                 clockSource: ap.activeAudioClockSource,
+                horizonMs: round(ap.getTargetScheduledHorizonSec() * 1000, 0),
                 timestampReject: ap._lastTimestampRejectReason,
             };
         } else {
@@ -549,7 +596,7 @@ export function createTelemetry(config) {
         setInterval(() => {
             const level = measureLevel();
             if (level && level.peak > peakSinceSnap) peakSinceSnap = level.peak;
-        }, 100);
+        }, 250);
 
         emit('env', collectEnvironment(extra));
     }
@@ -610,6 +657,7 @@ export function createTelemetry(config) {
 
     function start() {
         hookConsole();
+        startPerfMonitor();
         emit('hello', { session: session, device: config.device });
         setInterval(flush, FLUSH_INTERVAL_MS);
         setInterval(() => snapshot(), SNAPSHOT_INTERVAL_MS);

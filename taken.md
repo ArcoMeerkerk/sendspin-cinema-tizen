@@ -34,6 +34,10 @@ Melding 28-11-2026: in een Sendspin-groep toont de tv de titel maar speelt niets
 - [x] Bouw live diagnose: instelling **Diagnose naar laptop sturen** met IP en optionele poort (standaard `8930`), `telemetry.js` op de tv en `tools/diag-server.mjs` op de laptop. Commando's op afstand zoals `testTone`, `enableAudio`, `setOption codecs …` en `reload`.
 - [x] Herstel: de Tizen-browser werd als Safari herkend, waardoor FLAC ontbrak in de ondersteunde formaten. De speler vraagt nu eerst PCM (geen decoderwerk op de tv), daarna FLAC en Opus.
 - [x] Herstel: knoppen breken niet meer als de server een commando niet aanbiedt. `AudioContext` valt terug op de standaardsamplefrequentie als de tv een vaste frequentie weigert.
-- [ ] Verzamel diagnose op de tv: één keer in de Sendspin-groep en één keer los.
-- [ ] Bepaal de oorzaak uit de diagnose en herstel die.
+- [x] Verzamel diagnose op de tv (log 01-12-2026, Tizen 5.5, Chromium 94, 1 GB). Afspelen werkt, maar het hapert.
+- [x] Oorzaak 1: na een harde resync plande de bibliotheek een later audiodeel vóór de teruggezette eerdere delen. Dat gaf een resync-lus: tot ~40 resyncs en ~800 herplanningen per seconde. Hersteld en lokaal gereproduceerd: oud 1372 resyncs in 20 s, nieuw 1 resync voor één echte sprong.
+- [x] Oorzaak 2: Music Assistant stuurt ~27 s vooruit en de speler plande tot 20 s in, ~800 audiobronnen tegelijk. De tv plant nu 3 s vooruit (instelbaar met `setOption scheduleHorizon`).
+- [x] UI: geen `filter: blur` en `backdrop-filter` meer. Animaties gebruiken alleen `transform` en `opacity`. De achtergrond is een kleine geschaalde kopie van de hoes.
+- [x] Diagnose uitgebreid met haperingsmeting (event-loop-vertraging, fps, langste frame, long tasks), resync-soorten, geknipte bronnen en onderbrekingen.
+- [ ] Bevestig op de tv dat het haperen in de groep en in de UI weg is.
 
