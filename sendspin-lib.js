@@ -40,6 +40,15 @@ const RECORRECTION_TRANSIENT_CONFIRM_WINDOW_MS = RECORRECTION_CHECK_INTERVAL_MS 
 const HARD_RESYNC_STARTUP_GRACE_MS = 1000;
 const HARD_RESYNC_COOLDOWN_MS = 500;
 const SCHEDULE_HEADROOM_SEC = 0.2;
+// PCM chunks from Music Assistant are ~25 ms. Joining a few into one AudioBuffer cuts the number of
+// AudioBufferSourceNodes, onended callbacks and allocations several times (matters on TV CPUs).
+const PCM_COALESCE_DEFAULT_MS = 50;
+const PCM_COALESCE_MAX_WAIT_MS = 150;
+const HOST_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+const perfNow = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+function newAudioPerfStats() {
+    return { queueRuns: 0, queueMsSum: 0, queueMsMax: 0, ended: 0, endedLateMsSum: 0, endedLateMsMax: 0, decodeMsMax: 0, batches: 0, batchChunks: 0 };
+}
 const SCHEDULE_HORIZON_PRECISE_SEC = 20;
 const SCHEDULE_HORIZON_GOOD_SEC = 8;
 const SCHEDULE_HORIZON_POOR_SEC = 4;
@@ -163,9 +172,17 @@ class AudioProcessor {
             queueSkipNotRunning: 0, queueSkipNotSynced: 0,
             scheduled: 0, droppedLate: 0, lastDrop: null, lastScheduled: null,
             hardResyncError: 0, hardResyncGap: 0, cutSources: 0, underruns: 0,
-            contextSampleRateFallback: false,
+            contextSampleRateFallback: false, latencyHintRejected: false,
+            coalescedBatches: 0, coalescedChunks: 0, duplicateSkipped: 0, resyncLoopBreaks: 0,
         };
         this.maxScheduleHorizonSec = 0; // 0 = library default (up to 20 s)
+        // Optional AudioContext latencyHint, only set through the diagnostics experiments. Leave it unset:
+        // with "playback" Chrome advanced the audio clock in big steps, which broke sync (resync storm).
+        this.latencyHint = "";
+        this.pcmCoalesceUs = PCM_COALESCE_DEFAULT_MS * 1000;
+        this.pcmBatch = null;
+        this.pcmFlushTimer = null;
+        this.perfStats = newAudioPerfStats();
         // Load persisted output latency from storage
         this.loadPersistedLatency();
     }
@@ -798,6 +815,21 @@ class AudioProcessor {
     resetLatencySmoother() {
         this.smoothedOutputLatencyUs = null;
     }
+    // Returns and resets the per-interval timing stats (read by telemetry.js).
+    takePerfStats() {
+        const stats = this.perfStats;
+        this.perfStats = newAudioPerfStats();
+        return stats;
+    }
+    // Buffers we built ourselves from PCM have never been attached to a source node, so the
+    // defensive copy below is pure overhead for them.
+    takeChunkBuffer(chunk) {
+        if (chunk.fresh) {
+            chunk.fresh = false;
+            return chunk.buffer;
+        }
+        return this.copyBuffer(chunk.buffer);
+    }
     // Create a fresh copy of an AudioBuffer
     // Some decoders produce buffers with boundary artifacts - copying fixes this
     copyBuffer(buffer) {
@@ -887,8 +919,21 @@ class AudioProcessor {
         }
         const streamSampleRate = this.stateManager.currentStreamFormat?.sample_rate || 48000;
         const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+        const contextOptions = { sampleRate: streamSampleRate };
+        if (this.latencyHint) {
+            const numericHint = Number(this.latencyHint);
+            contextOptions.latencyHint = isFinite(numericHint) && numericHint > 0 ? numericHint : this.latencyHint;
+        }
         try {
-            this.audioContext = new AudioContextCtor({ sampleRate: streamSampleRate });
+            try {
+                this.audioContext = new AudioContextCtor(contextOptions);
+            }
+            catch (hintError) {
+                if (!contextOptions.latencyHint)
+                    throw hintError;
+                this.diag.latencyHintRejected = true;
+                this.audioContext = new AudioContextCtor({ sampleRate: streamSampleRate });
+            }
         }
         catch (e) {
             // Some TV browsers reject a forced sample rate; Web Audio resamples buffers itself.
@@ -1390,6 +1435,31 @@ class AudioProcessor {
     decodePCMData(audioData, format) {
         if (!this.audioContext)
             return null;
+        if ((format.bit_depth || 16) === 16 && HOST_LITTLE_ENDIAN && audioData.byteLength % 2 === 0) {
+            // Fast path: typed-array view instead of a DataView call per sample.
+            const samples = new Int16Array(audioData);
+            const channels = format.channels;
+            const frames = Math.floor(samples.length / channels);
+            const out = this.audioContext.createBuffer(channels, frames, format.sample_rate);
+            const scale = 1 / 32768;
+            if (channels === 2) {
+                const left = out.getChannelData(0);
+                const right = out.getChannelData(1);
+                for (let i = 0, j = 0; i < frames; i++, j += 2) {
+                    left[i] = samples[j] * scale;
+                    right[i] = samples[j + 1] * scale;
+                }
+            }
+            else {
+                for (let ch = 0; ch < channels; ch++) {
+                    const data = out.getChannelData(ch);
+                    for (let i = 0, j = ch; i < frames; i++, j += channels) {
+                        data[i] = samples[j] * scale;
+                    }
+                }
+            }
+            return out;
+        }
         const bytesPerSample = (format.bit_depth || 16) / 8;
         const dataView = new DataView(audioData);
         const numSamples = audioData.byteLength / (bytesPerSample * format.channels);
@@ -1465,6 +1535,10 @@ class AudioProcessor {
                     // Fall through to fallback on error
                 }
             }
+            if (format.codec === "pcm" && this.pcmCoalesceUs > 0) {
+                this.addPcmToBatch(audioData, serverTimeUs, generation, format);
+                return;
+            }
             // Fallback decode path (PCM, FLAC, or Opus via opus-encdec)
             const audioBuffer = await this.decodeAudioData(audioData, format);
             if (audioBuffer) {
@@ -1487,8 +1561,96 @@ class AudioProcessor {
             }
         }
     }
-    // Process the audio queue and schedule chunks in order
+    addPcmToBatch(audioData, serverTimeUs, generation, format) {
+        const frameBytes = ((format.bit_depth || 16) / 8) * format.channels;
+        const durationUs = (audioData.byteLength / frameBytes) * 1000000 / format.sample_rate;
+        let batch = this.pcmBatch;
+        // Only join chunks that follow each other exactly; anything else starts a new batch.
+        if (batch && (batch.generation !== generation || batch.format !== format || Math.abs(serverTimeUs - batch.endUs) > 2000)) {
+            this.flushPcmBatch();
+            batch = null;
+        }
+        if (!batch) {
+            batch = this.pcmBatch = { startUs: serverTimeUs, endUs: serverTimeUs, parts: [], bytes: 0, generation, format };
+        }
+        batch.parts.push(audioData);
+        batch.bytes += audioData.byteLength;
+        batch.endUs = serverTimeUs + durationUs;
+        if (batch.endUs - batch.startUs >= this.pcmCoalesceUs) {
+            this.flushPcmBatch();
+        }
+        else if (this.pcmFlushTimer === null) {
+            this.pcmFlushTimer = globalThis.setTimeout(() => {
+                this.pcmFlushTimer = null;
+                this.flushPcmBatch();
+            }, PCM_COALESCE_MAX_WAIT_MS);
+        }
+    }
+    flushPcmBatch() {
+        if (this.pcmFlushTimer !== null) {
+            clearTimeout(this.pcmFlushTimer);
+            this.pcmFlushTimer = null;
+        }
+        const batch = this.pcmBatch;
+        this.pcmBatch = null;
+        if (!batch)
+            return;
+        if (batch.generation !== this.stateManager.streamGeneration || !this.audioContext) {
+            this.diag.staleGeneration++;
+            return;
+        }
+        let data = batch.parts[0];
+        if (batch.parts.length > 1) {
+            const joined = new Uint8Array(batch.bytes);
+            let offset = 0;
+            for (const part of batch.parts) {
+                joined.set(new Uint8Array(part), offset);
+                offset += part.byteLength;
+            }
+            data = joined.buffer;
+        }
+        this.diag.coalescedBatches++;
+        this.diag.coalescedChunks += batch.parts.length;
+        this.perfStats.batches++;
+        this.perfStats.batchChunks += batch.parts.length;
+        const started = perfNow();
+        Promise.resolve(this.decodeAudioData(data, batch.format)).then((audioBuffer) => {
+            const ms = perfNow() - started;
+            if (ms > this.perfStats.decodeMsMax)
+                this.perfStats.decodeMsMax = ms;
+            if (!audioBuffer) {
+                this.diag.decodeFail++;
+                return;
+            }
+            if (batch.generation !== this.stateManager.streamGeneration) {
+                this.diag.staleGeneration++;
+                return;
+            }
+            this.audioBufferQueue.push({
+                buffer: audioBuffer,
+                serverTime: batch.startUs,
+                generation: batch.generation,
+                fresh: true,
+            });
+            this.scheduleQueueProcessing();
+        });
+    }
+    // Process the audio queue and schedule chunks in order (timed for diagnostics)
     processAudioQueue() {
+        const started = perfNow();
+        try {
+            this.processAudioQueueInner();
+        }
+        finally {
+            const ms = perfNow() - started;
+            const stats = this.perfStats;
+            stats.queueRuns++;
+            stats.queueMsSum += ms;
+            if (ms > stats.queueMsMax)
+                stats.queueMsMax = ms;
+        }
+    }
+    processAudioQueueInner() {
         if (!this.audioContext || !this.gainNode)
             return;
         if (this.audioContext.state !== "running") {
@@ -1528,6 +1690,9 @@ class AudioProcessor {
             }
         }
         // Schedule chunks until we have enough future audio to survive short JS throttling.
+        // Restarts after a cut requeue audio; cap them per run so a bad state can never spin the main thread.
+        let restartsThisRun = 0;
+        const MAX_RESTARTS_PER_RUN = 4;
         while (this.audioBufferQueue.length > 0) {
             const scheduledAheadSec = this.getScheduledAheadSec(audioContextRawTimeSec);
             if (this.nextPlaybackTime > 0 &&
@@ -1551,12 +1716,18 @@ class AudioProcessor {
                 }
                 this.recorrectionMinScheduleTimeSec = null;
                 playbackRate = 1.0;
-                chunk.buffer = this.copyBuffer(chunk.buffer);
+                chunk.buffer = this.takeChunkBuffer(chunk);
             }
             else {
                 // Subsequent chunks: schedule back-to-back for seamless playback
                 // Check if this chunk is contiguous with the last one
                 const expectedServerTime = this.lastScheduledServerTime;
+                // A chunk that ends before what is already scheduled is a duplicate (e.g. requeued twice):
+                // skip it instead of treating it as a timestamp gap and resyncing.
+                if (chunk.serverTime + chunk.buffer.duration * 1000000 <= expectedServerTime + 1000) {
+                    this.diag.duplicateSkipped++;
+                    continue;
+                }
                 const serverGapUs = chunk.serverTime - expectedServerTime;
                 const serverGapSec = serverGapUs / 1000000;
                 if (Math.abs(serverGapSec) < 0.1) {
@@ -1579,6 +1750,11 @@ class AudioProcessor {
                         this.diag.hardResyncError++;
                         const cut = this.cutScheduledSources(targetPlaybackTime - syncDelaySec);
                         if (this.restartAfterCut(chunk, cut)) {
+                            if (++restartsThisRun >= MAX_RESTARTS_PER_RUN) {
+                                this.diag.resyncLoopBreaks++;
+                                this.scheduleQueueProcessing();
+                                break;
+                            }
                             continue;
                         }
                         playbackTime = targetPlaybackTime;
@@ -1586,7 +1762,7 @@ class AudioProcessor {
                         playbackRate = 1.0;
                         this.currentCorrectionMethod = "resync";
                         this.lastSamplesAdjusted = 0;
-                        chunk.buffer = this.copyBuffer(chunk.buffer);
+                        chunk.buffer = this.takeChunkBuffer(chunk);
                     }
                     else if (Math.abs(correctionErrorMs) > thresholds.resyncAboveMs) {
                         // We cannot hard resync right now because startup grace or the
@@ -1601,7 +1777,7 @@ class AudioProcessor {
                         this.currentCorrectionMethod =
                             playbackRate === 1.0 ? "none" : "rate";
                         this.lastSamplesAdjusted = 0;
-                        chunk.buffer = this.copyBuffer(chunk.buffer);
+                        chunk.buffer = this.takeChunkBuffer(chunk);
                     }
                     else if (Math.abs(correctionErrorMs) < thresholds.deadbandBelowMs) {
                         // Tier 1: Within deadband - no correction needed
@@ -1610,7 +1786,7 @@ class AudioProcessor {
                         playbackRate = 1.0;
                         this.currentCorrectionMethod = "none";
                         this.lastSamplesAdjusted = 0;
-                        chunk.buffer = this.copyBuffer(chunk.buffer);
+                        chunk.buffer = this.takeChunkBuffer(chunk);
                     }
                     else if (Math.abs(correctionErrorMs) <= thresholds.samplesBelowMs) {
                         // Tier 2: Small error - use single sample insertion/deletion
@@ -1646,7 +1822,7 @@ class AudioProcessor {
                         this.currentCorrectionMethod =
                             playbackRate === 1.0 ? "none" : "rate";
                         this.lastSamplesAdjusted = 0;
-                        chunk.buffer = this.copyBuffer(chunk.buffer);
+                        chunk.buffer = this.takeChunkBuffer(chunk);
                     }
                 }
                 else {
@@ -1655,8 +1831,22 @@ class AudioProcessor {
                     this.resyncCount++;
                     this._intervalResyncCount++;
                     this.diag.hardResyncGap++;
+                    this.diag.lastGap = { gapMs: Math.round(serverGapUs / 100) / 10, durMs: Math.round(chunk.buffer.duration * 10000) / 10, queue: this.audioBufferQueue.length, scheduled: this.scheduledSources.length, fresh: !!chunk.fresh };
                     const cut = this.cutScheduledSources(targetPlaybackTime - syncDelaySec);
-                    if (this.restartAfterCut(chunk, cut)) {
+                    if (serverGapUs > 0) {
+                        // Forward jump: audio from before the jump that was cut is superseded by the new
+                        // timeline. Requeueing it made the next chunk hit the same gap again (resync loop).
+                        this.diag.cutSources += cut.cutCount;
+                        const before = this.audioBufferQueue.length;
+                        this.audioBufferQueue = this.audioBufferQueue.filter((c) => c.serverTime >= chunk.serverTime);
+                        this.diag.staleAfterGap = (this.diag.staleAfterGap || 0) + (before - this.audioBufferQueue.length);
+                    }
+                    else if (this.restartAfterCut(chunk, cut)) {
+                        if (++restartsThisRun >= MAX_RESTARTS_PER_RUN) {
+                            this.diag.resyncLoopBreaks++;
+                            this.scheduleQueueProcessing();
+                            break;
+                        }
                         continue;
                     }
                     playbackTime = targetPlaybackTime;
@@ -1664,7 +1854,7 @@ class AudioProcessor {
                     playbackRate = 1.0;
                     this.currentCorrectionMethod = "resync";
                     this.lastSamplesAdjusted = 0;
-                    chunk.buffer = this.copyBuffer(chunk.buffer);
+                    chunk.buffer = this.takeChunkBuffer(chunk);
                 }
             }
             // Track current rate for debugging
@@ -1716,6 +1906,15 @@ class AudioProcessor {
             };
             this.scheduledSources.push(scheduledEntry);
             source.onended = () => {
+                if (this.audioContext) {
+                    // How late the main thread saw the end event: a direct measure of main-thread congestion.
+                    const lateMs = (this.audioContext.currentTime - scheduledEntry.endTime) * 1000;
+                    const stats = this.perfStats;
+                    stats.ended++;
+                    stats.endedLateMsSum += lateMs;
+                    if (lateMs > stats.endedLateMsMax)
+                        stats.endedLateMsMax = lateMs;
+                }
                 const idx = this.scheduledSources.indexOf(scheduledEntry);
                 if (idx > -1)
                     this.scheduledSources.splice(idx, 1);
@@ -1773,6 +1972,11 @@ class AudioProcessor {
         this.scheduledSources = [];
         // Clear buffers and reset scheduling state
         this.audioBufferQueue = [];
+        this.pcmBatch = null;
+        if (this.pcmFlushTimer !== null) {
+            clearTimeout(this.pcmFlushTimer);
+            this.pcmFlushTimer = null;
+        }
         if (this.scheduleTimeout !== null) {
             clearTimeout(this.scheduleTimeout);
             this.scheduleTimeout = null;
@@ -2969,6 +3173,12 @@ class SendspinPlayer {
         this.audioProcessor = new AudioProcessor(this.stateManager, this.timeFilter, outputMode, config.audioElement, isAndroid, this.ownsAudioElement, isAndroid ? SILENT_AUDIO_SRC : undefined, config.syncDelay ?? getDefaultSyncDelay(), config.useHardwareVolume ?? false, config.correctionMode ?? "sync", storage, config.useOutputLatencyCompensation ?? true);
         if (config.scheduleHorizonSec > 0) {
             this.audioProcessor.maxScheduleHorizonSec = config.scheduleHorizonSec;
+        }
+        if (config.latencyHint !== undefined) {
+            this.audioProcessor.latencyHint = config.latencyHint;
+        }
+        if (config.pcmCoalesceMs !== undefined && isFinite(config.pcmCoalesceMs)) {
+            this.audioProcessor.pcmCoalesceUs = Math.max(0, config.pcmCoalesceMs) * 1000;
         }
         // Initialize WebSocket manager
         this.wsManager = new WebSocketManager();

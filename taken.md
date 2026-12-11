@@ -39,5 +39,8 @@ Melding 28-11-2026: in een Sendspin-groep toont de tv de titel maar speelt niets
 - [x] Oorzaak 2: Music Assistant stuurt ~27 s vooruit en de speler plande tot 20 s in, ~800 audiobronnen tegelijk. De tv plant nu 3 s vooruit (instelbaar met `setOption scheduleHorizon`).
 - [x] UI: geen `filter: blur` en `backdrop-filter` meer. Animaties gebruiken alleen `transform` en `opacity`. De achtergrond is een kleine geschaalde kopie van de hoes.
 - [x] Diagnose uitgebreid met haperingsmeting (event-loop-vertraging, fps, langste frame, long tasks), resync-soorten, geknipte bronnen en onderbrekingen.
+- [x] Versnelling (11-12-2026): PCM-stukjes van 25 ms worden samengevoegd tot blokken van 50 ms (helft minder audiobronnen en callbacks), snellere PCM-omzetting, geen onnodige bufferkopie. Pagina schrijft alleen bij echte wijzigingen, hoes wisselt zonder flits, voortgangsbalk is één compositor-animatie die alleen loopt als de bediening zichtbaar is, vignet zit in het kleine achtergrondplaatje, lichtere schaduwen.
+- [x] Herstel: bij een sprong vooruit in de tijdstempels werd oud audio opnieuw ingepland, wat een herstartlus gaf. Oud audio wordt nu weggegooid en er zijn hoogstens 4 herstarts per ronde. `latencyHint: playback` blijft uit: dat verstoorde de sync.
+- [x] Diagnose bij traagheid: frame-histogram, toets-tot-beeld-tijd, beelden per animatie, DOM-schrijfacties, gezondheid van de audioklok, late audio-events, netwerkgaten, eigen kosten en een automatische trace van 5 s.
 - [ ] Bevestig op de tv dat het haperen in de groep en in de UI weg is.
 

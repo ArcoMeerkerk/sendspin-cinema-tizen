@@ -8,10 +8,11 @@
 //
 // Live viewer:      http://localhost:8930/
 // Queue a command:  http://localhost:8930/cmd?name=testTone&args=destination
-//   commands: snapshot | env | verbose on|off | enableAudio | reconnect | reload |
+//   commands: snapshot | env | verbose on|off | enableAudio | reconnect | reload | trace [ms] | bench |
 //             correctionMode sync|quality|quality-local | syncDelay <ms> | volume <0-100> |
 //             mute true|false | controller <play|pause|next|previous> | testTone destination|gain |
-//             clearLatency | setOption <codecs|correctionMode|syncDelay|outputLatencyComp|outputMode|bufferCapacity|scheduleHorizon> [value] |
+//             clearLatency | setOption <codecs|correctionMode|syncDelay|outputLatencyComp|outputMode|bufferCapacity|
+//                                       scheduleHorizon|latencyHint|coalesceMs|animations> [value] |
 //             clearOptions
 //   (setOption values take effect after "reload")
 
@@ -61,14 +62,29 @@ function summarize(ev) {
             const lvl = d.level ? `rms=${d.level.rms} peak=${d.peakSinceLast}` : '';
             const pl = d.player ? `${d.player.isPlaying ? 'PLAY' : 'idle'} vol=${d.player.volume}${d.player.muted ? ' MUTED' : ''}` : '';
             const rs = d.diagDelta ? `resync+${(d.diagDelta.hardResyncError || 0) + (d.diagDelta.hardResyncGap || 0)} cut+${d.diagDelta.cutSources || 0} underrun+${d.diagDelta.underruns || 0}` : '';
-            const pf = d.perf ? `fps=${d.perf.fps} worstFrame=${d.perf.worstFrameMs}ms lag=${d.perf.lagMaxMs}ms long=${d.perf.longTasks}/${d.perf.longTaskMs}ms` : '';
-            return `snap ${pl} ${fmt} ${ctx} ${tm} ${ch} ${dd} ${rs} ${q} ${lvl} ${pf}`;
+            const pf = d.perf ? `fps=${d.perf.fps} worstFrame=${d.perf.worstFrameMs}ms hist=${(d.perf.frameHist || []).join('/')} lag=${d.perf.lagMaxMs}/${d.perf.lagSumMs ?? '-'}ms long=${d.perf.longTasks}/${d.perf.longTaskMs}ms` +
+                (d.perf.keyToFrameMs && d.perf.keyToFrameMs.n ? ` key→frame=${d.perf.keyToFrameMs.max}ms` : '') + ` dom=${d.perf.mutations ?? '-'} self=${d.perf.selfMs ?? '-'}ms` : '';
+            const clk = d.ctx && typeof d.ctx.clockRatio === 'number' ? `clock=${d.ctx.clockRatio}` : '';
+            const ap = d.audioPerf ? `qRun=${d.audioPerf.queueRuns}x≤${d.audioPerf.queueMsMax}ms endLate≤${d.audioPerf.endedLateMaxMs}ms batch=${d.audioPerf.chunksPerBatch}` : '';
+            const gap = d.chunks && d.chunks.gapMs && d.chunks.gapMs.n ? `gap≤${d.chunks.gapMs.max}ms` : '';
+            return `snap ${pl} ${fmt} ${ctx} ${clk} ${tm} ${ch} ${gap} ${dd} ${rs} ${q} ${ap} ${lvl} ${pf}`;
         }
         case 'rx':
         case 'tx': {
             const text = JSON.stringify(d.payload ?? d);
             return `${ev.type} ${d.type} ${text.length > 300 ? text.slice(0, 300) + '…' : text}`;
         }
+        case 'slow':
+            return `SLOW ${(d.reasons || []).join(', ')}`;
+        case 'trace': {
+            const frames = d.frames || [];
+            const bad = frames.filter(f => f > 34).length;
+            return `trace (${d.reason}) ${d.ms}ms frames=${frames.length} slow>34ms=${bad} worst=${frames.length ? Math.max(...frames) : '-'}ms lags=${(d.lags || []).length} longTasks=${(d.longTasks || []).length} chunkGaps=${(d.chunkGaps || []).length}`;
+        }
+        case 'ui':
+            return d.ms !== undefined
+                ? `ui ${d.transition} ${d.ms}ms (planned ${d.planned}) frames=${d.frames} fps=${d.fps} worst=${d.worstFrameMs}ms${d.cancelled ? ' cancelled' : ''}`
+                : `ui ${JSON.stringify(d)}`;
         case 'console':
             return `console.${d.level} ${(d.args || []).map(a => typeof a === 'string' ? a : JSON.stringify(a)).join(' ').slice(0, 400)}`;
         default: {
@@ -85,6 +101,7 @@ function colorFor(ev) {
     if (ev.type === 'snap') return 90;
     if (ev.type === 'rx' || ev.type === 'tx') return 36;
     if (ev.type === 'cmd-result') return 35;
+    if (ev.type === 'slow' || ev.type === 'trace') return 33;
     return 0;
 }
 

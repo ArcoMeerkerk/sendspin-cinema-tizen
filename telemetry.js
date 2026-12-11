@@ -5,7 +5,7 @@
 // Kept compatible with older TV Chromium builds (no ||=, ??=, Array.prototype.at, etc.).
 
 export const DIAG_DEFAULT_PORT = 8930;
-export const DIAG_OPTION_KEYS = ['codecs', 'correctionMode', 'syncDelay', 'outputLatencyComp', 'outputMode', 'bufferCapacity', 'scheduleHorizon'];
+export const DIAG_OPTION_KEYS = ['codecs', 'correctionMode', 'syncDelay', 'outputLatencyComp', 'outputMode', 'bufferCapacity', 'scheduleHorizon', 'latencyHint', 'coalesceMs', 'animations'];
 
 const FLUSH_INTERVAL_MS = 1000;
 const SNAPSHOT_INTERVAL_MS = 1000;
@@ -14,6 +14,10 @@ const MAX_BATCH = 500;
 const MAX_STRING = 4000;
 const CONSOLE_LIMIT_PER_SEC = 80;
 const DETAILED_CHUNKS_PER_STREAM = 12;
+const TRACE_MS = 5000;
+const SLOW_COOLDOWN_MS = 30000;
+// Frame-time histogram buckets (ms): <=20 (60 fps), <=34 (30 fps), <=50, <=100, >100.
+const FRAME_BUCKETS = [20, 34, 50, 100];
 
 function now() { return performance.now(); }
 
@@ -108,36 +112,66 @@ export function createTelemetry(config) {
     let analyserBuffer = null;
     let analyserContext = null;
     let peakSinceSnap = 0;
+    let lastChunkAt = 0;
+    let lastClock = null;
+    let lastHeapMB = null;
 
     // ---------- main-thread / rendering performance ----------
     // Event-loop lag shows JS stalls (audio scheduling, GC); rAF frame times show UI stutter;
-    // long tasks (if supported) name the blocking work.
+    // long tasks (if supported) name the blocking work. Key presses are timed until the next frame,
+    // CSS transitions are timed with the frames they got, and DOM mutations are counted.
     let perf = null;
+    let totalFrames = 0;
+    let pendingKeyAt = 0;
+    let trace = null;
+    const activeTransitions = {};
     function resetPerf() {
-        perf = { lagMaxMs: 0, lagOver50: 0, frames: 0, worstFrameMs: 0, framesOver50: 0, longTasks: 0, longTaskMs: 0, longTaskMaxMs: 0 };
+        perf = {
+            lagMaxMs: 0, lagOver50: 0, lagSumMs: 0, frames: 0, worstFrameMs: 0, framesOver50: 0, hist: [0, 0, 0, 0, 0],
+            longTasks: 0, longTaskMs: 0, longTaskMaxMs: 0, keyToFrame: makeStats(), mutations: 0, selfMs: 0,
+        };
     }
     resetPerf();
+    function timed(fn) {
+        const started = now();
+        try { return fn(); } finally { perf.selfMs += now() - started; }
+    }
     function startPerfMonitor() {
         let expected = now() + 50;
         setInterval(() => {
             const t = now();
             const lag = t - expected;
+            if (lag > 0) perf.lagSumMs += lag;
             if (lag > perf.lagMaxMs) perf.lagMaxMs = lag;
             if (lag > 50) perf.lagOver50++;
+            if (trace && lag > 8) trace.lags.push([Math.round(t - trace.start), Math.round(lag)]);
             expected = t + 50;
         }, 50);
         let last = 0;
         const frame = (ts) => {
+            totalFrames++;
             if (last) {
                 const dt = ts - last;
                 perf.frames++;
                 if (dt > perf.worstFrameMs) perf.worstFrameMs = dt;
                 if (dt > 50) perf.framesOver50++;
+                let b = 0;
+                while (b < FRAME_BUCKETS.length && dt > FRAME_BUCKETS[b]) b++;
+                perf.hist[b]++;
+                for (const key in activeTransitions) {
+                    if (dt > activeTransitions[key].worst) activeTransitions[key].worst = dt;
+                }
+                if (trace) trace.frames.push(Math.round(dt));
+            }
+            if (pendingKeyAt) {
+                addStat(perf.keyToFrame, now() - pendingKeyAt);
+                pendingKeyAt = 0;
             }
             last = ts;
             requestAnimationFrame(frame);
         };
         requestAnimationFrame(frame);
+        window.addEventListener('keydown', () => { if (!pendingKeyAt) pendingKeyAt = now(); }, true);
         try {
             if (typeof PerformanceObserver !== 'undefined' && PerformanceObserver.supportedEntryTypes && PerformanceObserver.supportedEntryTypes.indexOf('longtask') !== -1) {
                 new PerformanceObserver(list => {
@@ -145,15 +179,112 @@ export function createTelemetry(config) {
                         perf.longTasks++;
                         perf.longTaskMs += entry.duration;
                         if (entry.duration > perf.longTaskMaxMs) perf.longTaskMaxMs = entry.duration;
+                        if (trace) trace.longTasks.push([Math.round(entry.startTime - trace.start), Math.round(entry.duration)]);
                         if (entry.duration > 200) emit('longtask', { ms: Math.round(entry.duration), name: entry.name });
                     });
                 }).observe({ entryTypes: ['longtask'] });
             }
         } catch (e) { /* not supported */ }
+        try {
+            const badge = document.getElementById('diag-badge');
+            new MutationObserver(list => {
+                for (let i = 0; i < list.length; i++) {
+                    const target = list[i].target;
+                    if (badge && (target === badge || (target.parentNode === badge))) continue;
+                    perf.mutations++;
+                }
+            }).observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
+        } catch (e) { /* not supported */ }
+        const transitionName = (e) => {
+            const el = e.target;
+            const id = el && (el.id || (typeof el.className === 'string' && el.className.split(' ')[0]) || el.tagName);
+            return id + ':' + e.propertyName;
+        };
+        document.addEventListener('transitionstart', e => {
+            activeTransitions[transitionName(e)] = { at: now(), frames: totalFrames, worst: 0 };
+        });
+        const finishTransition = (e, cancelled) => {
+            const key = transitionName(e);
+            const info = activeTransitions[key];
+            if (!info) return;
+            delete activeTransitions[key];
+            const ms = now() - info.at;
+            const frames = totalFrames - info.frames;
+            emit('ui', { transition: key, ms: Math.round(ms), planned: Math.round((e.elapsedTime || 0) * 1000), frames: frames, fps: ms > 0 ? round(frames * 1000 / ms, 0) : null, worstFrameMs: Math.round(info.worst), cancelled: cancelled || undefined });
+        };
+        document.addEventListener('transitionend', e => finishTransition(e, false));
+        document.addEventListener('transitioncancel', e => finishTransition(e, true));
+    }
+
+    // ---------- slow detection and short high-resolution traces ----------
+    let lastSlowAt = -Infinity;
+    function startTrace(ms, reason) {
+        if (trace) return;
+        trace = { start: now(), reason: reason, frames: [], lags: [], longTasks: [], chunkGaps: [], samples: [] };
+        const sampler = setInterval(() => {
+            if (!trace) return;
+            const ap = player && player.audioProcessor;
+            const ctx = ap && ap.audioContext;
+            trace.samples.push([
+                Math.round(now() - trace.start),
+                ctx ? Math.round(ap.getScheduledAheadSec(ctx.currentTime) * 1000) : null,
+                ap ? ap.audioBufferQueue.length : null,
+                ap ? ap.scheduledSources.length : null,
+            ]);
+        }, 100);
+        setTimeout(() => {
+            clearInterval(sampler);
+            const done = trace;
+            trace = null;
+            emit('trace', {
+                reason: done.reason, ms: Math.round(now() - done.start),
+                frames: done.frames, lags: done.lags, longTasks: done.longTasks, chunkGaps: done.chunkGaps,
+                samples: done.samples, sampleFields: ['t', 'aheadMs', 'queue', 'scheduledSources'],
+            });
+        }, ms || TRACE_MS);
+    }
+    function checkSlow(snap) {
+        const reasons = [];
+        const p = snap.perf;
+        if (!document.hidden) {
+            if (p.fps && p.fps < 40) reasons.push('fps ' + p.fps);
+            if (p.worstFrameMs > 100) reasons.push('frame ' + p.worstFrameMs + 'ms');
+        }
+        if (p.lagMaxMs > 100) reasons.push('lag ' + p.lagMaxMs + 'ms');
+        if (p.longTaskMaxMs > 100) reasons.push('longtask ' + p.longTaskMaxMs + 'ms');
+        if (snap.ctx && typeof snap.ctx.clockRatio === 'number' && snap.ctx.clockRatio < 0.985) reasons.push('audio clock ' + snap.ctx.clockRatio);
+        const dd = snap.diagDelta || {};
+        if (dd.underruns > 0) reasons.push('underrun ' + dd.underruns);
+        if (dd.droppedLate > 0) reasons.push('dropped ' + dd.droppedLate);
+        if ((dd.hardResyncError || 0) + (dd.hardResyncGap || 0) > 0) reasons.push('resync ' + ((dd.hardResyncError || 0) + (dd.hardResyncGap || 0)));
+        if (snap.audioPerf && snap.audioPerf.endedLateMaxMs > 150) reasons.push('late events ' + snap.audioPerf.endedLateMaxMs + 'ms');
+        if (snap.chunks && snap.chunks.gapMs && snap.chunks.gapMs.max > 500) reasons.push('network gap ' + snap.chunks.gapMs.max + 'ms');
+        if (!reasons.length) return;
+        const t = now();
+        if (t - lastSlowAt < SLOW_COOLDOWN_MS) return;
+        lastSlowAt = t;
+        emit('slow', { reasons: reasons, perf: p, audioPerf: snap.audioPerf, sched: snap.sched, ctx: snap.ctx, ui: snap.ui });
+        startTrace(TRACE_MS, reasons.join(', '));
+    }
+
+    function cpuBenchmark() {
+        // Fixed workloads so TVs (and runs) can be compared: float math, typed-array writes, DOM style read.
+        const t0 = now();
+        let x = 0;
+        for (let i = 0; i < 1000000; i++) x += Math.sqrt(i) * 1.0001;
+        const t1 = now();
+        const arr = new Float32Array(1 << 19);
+        for (let i = 0; i < arr.length; i++) arr[i] = i * 0.5;
+        const t2 = now();
+        let objs = [];
+        for (let i = 0; i < 100000; i++) objs.push({ i: i, v: i * 2 });
+        objs = null;
+        const t3 = now();
+        emit('bench', { mathMs: round(t1 - t0, 1), typedArrayMs: round(t2 - t1, 1), allocMs: round(t3 - t2, 1), check: x > 0 });
     }
 
     function resetChunkWindow() {
-        chunkWindow = { count: 0, bytes: 0, types: {}, leadMs: makeStats(), decodeMs: makeStats(), durationMs: makeStats(), notSynced: 0 };
+        chunkWindow = { count: 0, bytes: 0, types: {}, leadMs: makeStats(), decodeMs: makeStats(), durationMs: makeStats(), gapMs: makeStats(), notSynced: 0 };
     }
     resetChunkWindow();
 
@@ -169,7 +300,7 @@ export function createTelemetry(config) {
         if (sending || queue.length === 0) return;
         sending = true;
         const batch = queue.splice(0, MAX_BATCH);
-        const body = JSON.stringify({ session: session, device: config.device, dropped: droppedEvents, events: batch });
+        const body = timed(() => JSON.stringify({ session: session, device: config.device, dropped: droppedEvents, events: batch }));
         let controller = null;
         let timer = null;
         if (typeof AbortController !== 'undefined') {
@@ -232,7 +363,6 @@ export function createTelemetry(config) {
         window.addEventListener('unhandledrejection', e => emit('error', { kind: 'unhandledrejection', reason: safeValue(e.reason) }));
         document.addEventListener('visibilitychange', () => emit('page', { visibility: document.visibilityState, hidden: document.hidden }));
         window.addEventListener('pagehide', () => { emit('page', { event: 'pagehide' }); flush(); });
-        document.addEventListener('transitionstart', e => { if (e.target && e.target.id) emit('ui', { transition: e.propertyName, target: e.target.id }); });
         window.addEventListener('online', () => emit('page', { event: 'online' }));
         window.addEventListener('offline', () => emit('page', { event: 'offline' }));
     }
@@ -297,6 +427,21 @@ export function createTelemetry(config) {
                 wav: probe.canPlayType('audio/wav'),
             };
         } catch (e) { /* ignore */ }
+        try {
+            const canvas = document.createElement('canvas');
+            const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+            if (gl) {
+                const info = gl.getExtension('WEBGL_debug_renderer_info');
+                env.gpu = {
+                    vendor: gl.getParameter(info ? info.UNMASKED_VENDOR_WEBGL : gl.VENDOR),
+                    renderer: gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER),
+                    maxTexture: gl.getParameter(gl.MAX_TEXTURE_SIZE),
+                };
+                const lose = gl.getExtension('WEBGL_lose_context');
+                if (lose) lose.loseContext();
+            }
+        } catch (e) { env.gpuError = String(e); }
+        try { env.reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) { /* ignore */ }
         if (extra) Object.keys(extra).forEach(k => { env[k] = extra[k]; });
         if (player) {
             try { env.supportedFormats = player.protocolHandler.getSupportedFormats(); } catch (e) { env.supportedFormatsError = String(e); }
@@ -305,6 +450,9 @@ export function createTelemetry(config) {
             env.correctionMode = player.audioProcessor.correctionMode;
             env.syncDelayMs = player.audioProcessor.syncDelayMs;
             env.useNativeOpus = player.audioProcessor.useNativeOpus;
+            env.latencyHint = player.audioProcessor.latencyHint;
+            env.pcmCoalesceMs = player.audioProcessor.pcmCoalesceUs / 1000;
+            env.scheduleHorizonSec = player.audioProcessor.maxScheduleHorizonSec;
         }
         return env;
     }
@@ -356,10 +504,19 @@ export function createTelemetry(config) {
     }
 
     function snapshot(reason) {
+        timed(() => snapshotInner(reason));
+    }
+
+    function snapshotInner(reason) {
         const snap = { reason: reason || 'interval', queueOut: queue.length, droppedEvents: droppedEvents, sentOk: sentOk, sendFail: sendFail };
-        snap.perf = { lagMaxMs: round(perf.lagMaxMs, 0), lagOver50: perf.lagOver50, fps: perf.frames, worstFrameMs: round(perf.worstFrameMs, 0), framesOver50: perf.framesOver50, longTasks: perf.longTasks, longTaskMs: round(perf.longTaskMs, 0), longTaskMaxMs: round(perf.longTaskMaxMs, 0) };
+        snap.perf = {
+            lagMaxMs: round(perf.lagMaxMs, 0), lagOver50: perf.lagOver50, lagSumMs: round(perf.lagSumMs, 0),
+            fps: perf.frames, worstFrameMs: round(perf.worstFrameMs, 0), framesOver50: perf.framesOver50, frameHist: perf.hist,
+            longTasks: perf.longTasks, longTaskMs: round(perf.longTaskMs, 0), longTaskMaxMs: round(perf.longTaskMaxMs, 0),
+            keyToFrameMs: readStat(perf.keyToFrame), mutations: perf.mutations, selfMs: round(perf.selfMs, 1),
+        };
         resetPerf();
-        if (!player) { emit('snap', snap); return; }
+        if (!player) { emit('snap', snap); checkSlow(snap); return; }
         const ap = player.audioProcessor;
         const sm = player.stateManager;
         const tf = player.timeFilter;
@@ -378,13 +535,25 @@ export function createTelemetry(config) {
                 baseLatencyMs: round((ctx.baseLatency || 0) * 1000, 1), outputLatencyMs: round((ctx.outputLatency || 0) * 1000, 1),
                 gain: ap.gainNode ? round(ap.gainNode.gain.value, 3) : null,
             };
+            // Audio clock health: how much audio time passed per wall-clock second. Below ~0.985 means the
+            // audio thread is stalling (audible glitches) even if the scheduling looks fine.
+            let clockCtx = ctx.currentTime, clockPerf = now();
             try {
                 if (ctx.getOutputTimestamp) {
                     const ts = ctx.getOutputTimestamp();
                     snap.ctx.outCtxTime = round(ts.contextTime, 3);
                     snap.ctx.outPerfLagMs = round(now() - ts.performanceTime, 1);
+                    if (ts.performanceTime > 0) { clockCtx = ts.contextTime; clockPerf = ts.performanceTime; }
                 }
             } catch (e) { /* ignore */ }
+            if (lastClock && lastClock.ctx === ctx && ctx.state === 'running' && lastClock.state === 'running' && clockPerf > lastClock.perf) {
+                const wallMs = clockPerf - lastClock.perf;
+                const audioMs = (clockCtx - lastClock.time) * 1000;
+                snap.ctx.clockRatio = round(audioMs / wallMs, 4);
+                snap.ctx.clockLostMs = round(wallMs - audioMs, 1);
+            }
+            lastClock = { ctx: ctx, time: clockCtx, perf: clockPerf, state: ctx.state };
+            snap.ctx.latencyHint = ap.latencyHint;
             snap.level = measureLevel();
             snap.peakSinceLast = round(peakSinceSnap, 4);
             peakSinceSnap = 0;
@@ -404,6 +573,14 @@ export function createTelemetry(config) {
         snap.time = { synced: tf.is_synchronized, count: tf.count, offsetMs: round(tf.offset / 1000, 2), errorMs: round(tf.error / 1000, 2), drift: tf.drift, rtt: readStat(counters.timeRtt) };
         counters.timeRtt = makeStats();
         try { snap.sync = player.syncInfo; } catch (e) { /* ignore */ }
+        if (ap.takePerfStats) {
+            const s = ap.takePerfStats();
+            snap.audioPerf = {
+                queueRuns: s.queueRuns, queueMsAvg: s.queueRuns ? round(s.queueMsSum / s.queueRuns, 2) : 0, queueMsMax: round(s.queueMsMax, 1),
+                ended: s.ended, endedLateAvgMs: s.ended ? round(s.endedLateMsSum / s.ended, 1) : 0, endedLateMaxMs: round(s.endedLateMsMax, 0),
+                decodeMsMax: round(s.decodeMsMax, 1), batches: s.batches, chunksPerBatch: s.batches ? round(s.batchChunks / s.batches, 1) : 0,
+            };
+        }
         if (ap.diag) {
             snap.diag = Object.assign({}, ap.diag);
             snap.diagDelta = diffCounters(ap.diag, lastDiag);
@@ -412,17 +589,26 @@ export function createTelemetry(config) {
         snap.chunks = {
             count: chunkWindow.count, bytes: chunkWindow.bytes, types: chunkWindow.types, notSynced: chunkWindow.notSynced,
             leadMs: readStat(chunkWindow.leadMs), decodeMs: readStat(chunkWindow.decodeMs), durationMs: readStat(chunkWindow.durationMs),
+            gapMs: readStat(chunkWindow.gapMs),
         };
         resetChunkWindow();
         snap.messages = { rx: counters.rx, tx: counters.tx, rxBinary: counters.rxBinary, rxBinaryBytes: counters.rxBinaryBytes };
         const el = ap.audioElement;
         if (el) snap.audioElement = { paused: el.paused, readyState: el.readyState, muted: el.muted, volume: el.volume, error: el.error && el.error.code };
         snap.page = { hidden: document.hidden, focus: document.activeElement && (document.activeElement.id || document.activeElement.tagName) };
-        if (performance.memory) snap.page.heapMB = round(performance.memory.usedJSHeapSize / 1048576, 1);
+        if (performance.memory) {
+            const heapMB = performance.memory.usedJSHeapSize / 1048576;
+            snap.page.heapMB = round(heapMB, 1);
+            snap.page.heapTotalMB = round(performance.memory.totalJSHeapSize / 1048576, 1);
+            // A drop since the last snapshot means a garbage collection ran in between.
+            if (lastHeapMB !== null && heapMB < lastHeapMB - 0.5) snap.page.gcFreedMB = round(lastHeapMB - heapMB, 1);
+            lastHeapMB = heapMB;
+        }
         if (config.getUiState) {
             try { snap.ui = config.getUiState(); } catch (e) { /* ignore */ }
         }
         emit('snap', snap);
+        checkSlow(snap);
     }
 
     // ---------- player instrumentation ----------
@@ -493,6 +679,13 @@ export function createTelemetry(config) {
 
         wrap(ap, 'handleBinaryMessage', original => function (data) {
             counters.rxBinary++;
+            const arrived = now();
+            if (lastChunkAt) {
+                const gap = arrived - lastChunkAt;
+                addStat(chunkWindow.gapMs, gap);
+                if (trace && gap > 60) trace.chunkGaps.push([Math.round(arrived - trace.start), Math.round(gap)]);
+            }
+            lastChunkAt = arrived;
             const bytes = data && data.byteLength || 0;
             counters.rxBinaryBytes += bytes;
             chunkWindow.count++;
@@ -550,7 +743,7 @@ export function createTelemetry(config) {
                 const result = original.apply(this, arguments);
                 if (!existed && this.audioContext) {
                     const ctx = this.audioContext;
-                    emit('audio', { event: 'context-created', info: describeContext(ctx), outputMode: this.outputMode, fallback: this.diag && this.diag.contextSampleRateFallback });
+                    emit('audio', { event: 'context-created', info: describeContext(ctx), outputMode: this.outputMode, fallback: this.diag && this.diag.contextSampleRateFallback, latencyHint: this.latencyHint, latencyHintRejected: this.diag && this.diag.latencyHintRejected });
                     ctx.addEventListener && ctx.addEventListener('statechange', () => emit('audio', { event: 'statechange', state: ctx.state, currentTime: ctx.currentTime }));
                     ensureAnalyser();
                 }
@@ -626,6 +819,8 @@ export function createTelemetry(config) {
         try {
             switch (command.name) {
                 case 'snapshot': snapshot('command'); result = 'ok'; break;
+                case 'trace': startTrace(Number(args[0]) || TRACE_MS, 'command'); result = 'tracing'; break;
+                case 'bench': cpuBenchmark(); result = 'ok'; break;
                 case 'env': emit('env', collectEnvironment()); result = 'ok'; break;
                 case 'verbose': verbose = args[0] !== 'off'; result = verbose; break;
                 case 'enableAudio': result = 'pending'; player.enableAudio().then(() => emit('cmd-result', { id: command.id, name: 'enableAudio', state: player.audioProcessor.audioContext && player.audioProcessor.audioContext.state }), e => emit('cmd-result', { id: command.id, error: safeValue(e) })); break;
@@ -661,6 +856,7 @@ export function createTelemetry(config) {
         emit('hello', { session: session, device: config.device });
         setInterval(flush, FLUSH_INTERVAL_MS);
         setInterval(() => snapshot(), SNAPSHOT_INTERVAL_MS);
+        setTimeout(cpuBenchmark, 4000);
     }
 
     return {
